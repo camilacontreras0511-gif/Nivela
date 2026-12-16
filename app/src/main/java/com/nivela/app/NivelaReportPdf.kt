@@ -145,7 +145,7 @@ private fun createSharedReport(context: Context, report: NivelaPdfReport): Uri {
     val file = File(draft, report.filename)
     try {
         file.outputStream().use { writeReportPdf(report, it) }
-        return FileProvider.getUriForFile(context, "${context.packageName}.reportes", file)
+        return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     } catch (error: Exception) {
         file.delete()
         draft.delete()

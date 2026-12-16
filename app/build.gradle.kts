@@ -20,6 +20,24 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    flavorDimensions += "environment"
+    productFlavors {
+        create("prod") {
+            dimension = "environment"
+            isDefault = true
+            applicationId = "com.nivela.app"
+            resValue("string", "app_name", "Nivela")
+            buildConfigField("boolean", "IS_DEMO", "false")
+        }
+        create("demo") {
+            dimension = "environment"
+            applicationIdSuffix = ".demo"
+            versionNameSuffix = "-demo"
+            resValue("string", "app_name", "Nivela Demo")
+            buildConfigField("boolean", "IS_DEMO", "true")
+        }
+    }
+
     buildTypes {
         release {
             optimization {
@@ -34,6 +52,8 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
+        resValues = true
     }
 }
 
