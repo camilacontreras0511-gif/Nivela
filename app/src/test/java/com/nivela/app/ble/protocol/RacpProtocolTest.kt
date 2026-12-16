@@ -19,6 +19,7 @@ class RacpProtocolTest {
         assertArrayEquals(hex("01 03 01 83 00"), RacpProtocol.reportFromSequence(131))
         assertArrayEquals(hex("01 03 01 34 12"), RacpProtocol.reportFromSequence(0x1234))
         assertArrayEquals(hex("04 01"), RacpProtocol.countAllRecords())
+        assertArrayEquals(hex("03 00"), RacpProtocol.abortOperation())
     }
 
     @Test(expected = IllegalArgumentException::class)

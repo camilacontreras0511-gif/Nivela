@@ -9,6 +9,7 @@ object RacpProtocol {
 
     // OpCodes de solicitud
     private const val OP_REPORT_STORED_RECORDS: Byte = 0x01
+    private const val OP_ABORT_OPERATION: Byte = 0x03
     private const val OP_REPORT_NUMBER_OF_STORED_RECORDS: Byte = 0x04
 
     // OpCodes de respuesta (Indicate en 0x2A52)
@@ -94,6 +95,14 @@ object RacpProtocol {
     fun countAllRecords(): ByteArray = byteArrayOf(
         OP_REPORT_NUMBER_OF_STORED_RECORDS,
         OPERATOR_ALL_RECORDS,
+    )
+
+    /**
+     * `03 00`: Solicita abortar la operación RACP en curso (corte temprano).
+     */
+    fun abortOperation(): ByteArray = byteArrayOf(
+        OP_ABORT_OPERATION,
+        OPERATOR_NULL.toByte(),
     )
 
     sealed interface RacpResponse {

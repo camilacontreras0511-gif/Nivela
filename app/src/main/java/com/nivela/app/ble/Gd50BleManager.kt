@@ -168,10 +168,10 @@ internal class Gd50BleManager(
     }
 
     /**
-     * Envía el comando RACP `01 02 01 LL HH` (registros con secuencia `<= maxSequence`).
+     * Envía el comando RACP `03 00` para abortar la transferencia en curso (corte temprano).
      */
-    suspend fun requestRecordsUpToSequence(maxSequence: Int) {
-        sendRacpCommand(RacpProtocol.reportUpToSequence(maxSequence))
+    suspend fun abortRacpOperation() {
+        sendRacpCommand(RacpProtocol.abortOperation())
     }
 
     suspend fun disconnectSafely() {
