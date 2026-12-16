@@ -1,6 +1,7 @@
 # Especificación Técnica — Paso a Producción (`prod` y `demo`) — `nivela-mobile`
 
 **Rama:** `feat/produccion-sin-demo` (apilada sobre `feat/ble-gd50`)  
+**Estado:** Completada y validada en dispositivo físico (prod y demo en paralelo)  
 **Objetivo:** Desacoplar la app de los datos ficticios y fechas fijas para uso clínico real en `prod`, manteniendo en paralelo una variante `demo` mediante `BuildConfig.IS_DEMO`, sin mover archivos entre source sets ni añadir capas de abstracción innecesarias.
 
 **Fuera de alcance:** Módulo BLE (`com.nivela.app.ble.*`), esquema Room v2, guía nutricional (`PdfRenderer`, `alimentos.tsv`, `MealLog`), UI de lecturas en revisión (`feat/revision-ble-ui`) y segundo plano (`feat/post-mvp`).
@@ -85,9 +86,9 @@ sealed interface MomentSuggestion {
 
 ## 5. Criterios de aceptación
 
-* [ ] `./gradlew testProdDebugUnitTest testDemoDebugUnitTest` aprueba el 100% de los tests (26 existentes + `MomentSuggesterTest`).
-* [ ] `./gradlew assembleProdDebug assembleDemoDebug` compila sin errores.
-* [ ] `Nivela` (`com.nivela.app`) y `Nivela Demo` (`com.nivela.app.demo`) se instalan en paralelo en el mismo teléfono sin conflicto de `FileProvider` y con datos completamente aislados.
-* [ ] En `prod`: arranque limpio con fecha real (`LocalDate.now()`), sin lecturas ficticias ni textos `"Datos de ejemplo"` en UI ni en PDFs (Endocrinología y Nutrición).
-* [ ] `Panel.CONFIRM` carga la lectura real seleccionada o recién sincronizada por BLE, sugiere el momento con `MomentSuggester` y aplica correctamente los umbrales de nota de comida (`> 91` / `> 140`).
-* [ ] Sin regresiones en BLE GD50, Room v2, guía nutricional ni `MealLog` en modo 100% offline.
+* [x] `./gradlew testProdDebugUnitTest testDemoDebugUnitTest` aprueba el 100% de los tests (26 existentes + `MomentSuggesterTest`).
+* [x] `./gradlew assembleProdDebug assembleDemoDebug` compila sin errores.
+* [x] `Nivela` (`com.nivela.app`) y `Nivela Demo` (`com.nivela.app.demo`) se instalan en paralelo en el mismo teléfono sin conflicto de `FileProvider` y con datos completamente aislados.
+* [x] En `prod`: arranque limpio con fecha real (`LocalDate.now()`), sin lecturas ficticias ni textos `"Datos de ejemplo"` en UI ni en PDFs (Endocrinología y Nutrición).
+* [x] `Panel.CONFIRM` carga la lectura real seleccionada o recién sincronizada por BLE, sugiere el momento con `MomentSuggester` y aplica correctamente los umbrales de nota de comida (`> 91` / `> 140`).
+* [x] Sin regresiones en BLE GD50, Room v2, guía nutricional ni `MealLog` en modo 100% offline.
