@@ -1,10 +1,13 @@
 package com.nivela.app
 
+import android.Manifest
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -48,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -75,6 +79,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import com.nivela.app.ble.Gd50SyncCoordinator
 import com.nivela.app.data.GlucoseReadingRepository
 import com.nivela.app.data.NivelaDatabase
 import java.io.IOException
@@ -85,7 +90,6 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -183,7 +187,6 @@ private enum class Panel {
 }
 
 private const val MAIN_SAMPLE_ID = "example-146"
-private const val SYNC_SAMPLE_ID = "sync-preview-112"
 
 private fun sampleReadings(saved: DemoReadingDetails): List<PreviewReading> {
     val today = ConfirmedExamples.map { (moment, reading) ->
@@ -224,7 +227,6 @@ private fun NivelaApp() {
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var session by rememberSaveable { mutableStateOf(arrayListOf<PreviewReading>()) }
     var historyRange by rememberSaveable { mutableStateOf<PreviewDateRange?>(null) }
-    var syncState by rememberSaveable { mutableStateOf(SyncPreview.READY) }
     var noteDraft by rememberSaveable { mutableStateOf("") }
     var mealDraftId by rememberSaveable { mutableStateOf<String?>(null) }
     var mealDraftTitle by rememberSaveable { mutableStateOf<String?>(null) }
@@ -233,6 +235,18 @@ private fun NivelaApp() {
     val store = remember(context) { DemoReadingStore(context) }
     val repository = remember(context) {
         GlucoseReadingRepository(NivelaDatabase.getInstance(context).glucoseReadingDao())
+    }
+    val syncCoordinator = remember(context, repository) {
+        Gd50SyncCoordinator(context, repository)
+    }
+    DisposableEffect(syncCoordinator) {
+        onDispose { syncCoordinator.cancelSync() }
+    }
+    val bleSyncState by syncCoordinator.state.collectAsState()
+    val blePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        syncCoordinator.startSync()
     }
     val persistedReadings by remember(repository) {
         repository.observeValidReadings()
@@ -273,6 +287,9 @@ private fun NivelaApp() {
 
     fun closePanel() {
         if (!isSaving) {
+            if (panel == Panel.SYNC) {
+                syncCoordinator.cancelSync()
+            }
             panel = null
             returnPanel = null
             saveFailed = false
@@ -374,25 +391,16 @@ private fun NivelaApp() {
         panel = Panel.MANUAL
     }
 
-    val activeSync = syncState
-    LaunchedEffect(panel, activeSync) {
-        if (panel == Panel.SYNC &&
-            (activeSync == SyncPreview.SEARCHING || activeSync == SyncPreview.SEARCHING_WITHOUT_DEVICE)
-        ) {
-            delay(1100)
-            syncState = when {
-                activeSync == SyncPreview.SEARCHING_WITHOUT_DEVICE -> SyncPreview.NO_DEVICE
-                entries.any { it.id == SYNC_SAMPLE_ID } -> SyncPreview.ALREADY_RECEIVED
-                else -> {
-                    upsert(PreviewReading(
-                        id = SYNC_SAMPLE_ID,
-                        value = 112,
-                        originalAt = ExampleDate.atTime(16, 10),
-                        origin = PreviewOrigin.GD50,
-                    ))
-                    SyncPreview.RECEIVED
-                }
-            }
+    fun startBleSync() {
+        if (syncCoordinator.hasBlePermissions()) {
+            syncCoordinator.startSync()
+        } else {
+            blePermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.BLUETOOTH_SCAN,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                ),
+            )
         }
     }
 
@@ -441,7 +449,7 @@ private fun NivelaApp() {
                     TodayScreen(
                         entries = entries,
                         onSync = {
-                            syncState = SyncPreview.READY
+                            syncCoordinator.reset()
                             panel = Panel.SYNC
                         },
                         onManual = { openManual() },
@@ -514,14 +522,21 @@ private fun NivelaApp() {
                             onBack = { closePanel() },
                         )
                         Panel.SYNC -> SyncDemoPanel(
-                            state = syncState,
-                            onStart = {
-                                syncState = if (it) SyncPreview.SEARCHING else SyncPreview.SEARCHING_WITHOUT_DEVICE
+                            state = bleSyncState,
+                            onStart = { startBleSync() },
+                            onViewReading = { latestId ->
+                                val target = latestId?.let { id -> entries.firstOrNull { it.id == id } }
+                                    ?: persistedReadings.firstOrNull { it.origin == PreviewOrigin.GD50 }
+                                if (target != null) {
+                                    openDetail(target)
+                                } else {
+                                    closePanel()
+                                }
                             },
-                            onViewReading = {
-                                entries.firstOrNull { it.id == SYNC_SAMPLE_ID }?.let { openDetail(it) }
+                            onRegisterManually = {
+                                syncCoordinator.cancelSync()
+                                openManual()
                             },
-                            onRegisterManually = { openManual() },
                             onBack = { closePanel() },
                         )
                         Panel.DATES -> HistoryDateFilter(
