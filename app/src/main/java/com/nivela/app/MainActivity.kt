@@ -49,6 +49,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
@@ -74,6 +75,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import com.nivela.app.data.GlucoseReadingRepository
+import com.nivela.app.data.NivelaDatabase
 import java.io.IOException
 import java.time.Instant
 import java.time.LocalDate
@@ -81,7 +84,6 @@ import java.time.LocalTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -229,9 +231,19 @@ private fun NivelaApp() {
     var saveFailed by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     val store = remember(context) { DemoReadingStore(context) }
+    val repository = remember(context) {
+        GlucoseReadingRepository(NivelaDatabase.getInstance(context).glucoseReadingDao())
+    }
+    val persistedReadings by remember(repository) {
+        repository.observeValidReadings()
+    }.collectAsState(initial = emptyList())
+    val persistedIds = remember(persistedReadings) {
+        persistedReadings.mapTo(hashSetOf()) { it.id }
+    }
     val tabState = rememberSaveableStateHolder()
     val scope = rememberCoroutineScope()
     var savedReading by remember { mutableStateOf<DemoReadingDetails?>(null) }
+    var pendingReading by remember { mutableStateOf<PreviewReading?>(null) }
     var isSaving by remember { mutableStateOf(false) }
 
     LaunchedEffect(store) { savedReading = withContext(Dispatchers.IO) { store.load() } }
@@ -243,7 +255,10 @@ private fun NivelaApp() {
         return
     }
 
-    val entries = (sampleReadings(saved) + session).associateBy { it.id }.values.toList()
+    val entries = (sampleReadings(saved) + listOfNotNull(pendingReading) + session + persistedReadings)
+        .associateBy { it.id }
+        .values
+        .toList()
     val selected = entries.firstOrNull { it.id == selectedId }
 
     fun upsert(entry: PreviewReading) {
@@ -266,6 +281,33 @@ private fun NivelaApp() {
 
     fun commit(entry: PreviewReading, nextPanel: Panel?) {
         if (isSaving) return
+        if (entry.id in persistedIds || entry.id == pendingReading?.id) {
+            isSaving = true
+            saveFailed = false
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        repository.updateUserFields(
+                            id = entry.id,
+                            effectiveAt = entry.effectiveAt,
+                            moment = entry.moment,
+                            note = entry.note,
+                            mealId = entry.mealId,
+                            mealTitle = entry.mealTitle,
+                        )
+                    }
+                    if (pendingReading?.id == entry.id) {
+                        pendingReading = entry
+                    }
+                    panel = nextPanel
+                } catch (_: Exception) {
+                    saveFailed = true
+                } finally {
+                    isSaving = false
+                }
+            }
+            return
+        }
         if (entry.id != MAIN_SAMPLE_ID || entry.details == saved) {
             upsert(entry)
             panel = nextPanel
@@ -449,14 +491,25 @@ private fun NivelaApp() {
                             initial = ExampleDate.atTime(LocalTime.now().withSecond(0).withNano(0)),
                             existing = null,
                             onSave = { value, time ->
-                                val entry = PreviewReading(
-                                    id = UUID.randomUUID().toString(),
-                                    value = value,
-                                    originalAt = time,
-                                    origin = PreviewOrigin.MANUAL,
-                                )
-                                upsert(entry)
-                                openMoment(entry)
+                                if (isSaving) return@ReadingEditor
+                                isSaving = true
+                                saveFailed = false
+                                scope.launch {
+                                    try {
+                                        val entry = withContext(Dispatchers.IO) {
+                                            repository.insertManual(
+                                                valueMgDl = value,
+                                                recordedAt = time,
+                                            )
+                                        }
+                                        pendingReading = entry
+                                        openMoment(entry)
+                                    } catch (_: Exception) {
+                                        saveFailed = true
+                                    } finally {
+                                        isSaving = false
+                                    }
+                                }
                             },
                             onBack = { closePanel() },
                         )
