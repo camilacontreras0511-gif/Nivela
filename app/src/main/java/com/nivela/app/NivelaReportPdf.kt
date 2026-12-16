@@ -51,6 +51,7 @@ internal data class NivelaPdfReport(
     val period: String,
     val includesFood: Boolean,
     val rows: List<List<String>>,
+    val isDemo: Boolean = BuildConfig.IS_DEMO,
 )
 
 @Composable
@@ -245,7 +246,9 @@ private class PdfReportLayout(
         canvas.drawText("Nivela", TABLE_LEFT.toFloat(), 54f, titlePaint)
         canvas.drawText(report.title, TABLE_LEFT.toFloat(), 86f, titlePaint)
         canvas.drawText(report.period, TABLE_LEFT.toFloat(), 108f, bodyPaint)
-        canvas.drawText("Datos de ejemplo", TABLE_LEFT.toFloat(), 126f, mutedPaint)
+        if (report.isDemo) {
+            canvas.drawText("Datos de ejemplo", TABLE_LEFT.toFloat(), 126f, mutedPaint)
+        }
 
         fill.color = Color.rgb(242, 228, 237)
         canvas.drawRect(TABLE_LEFT.toFloat(), 144f, TABLE_RIGHT.toFloat(), BODY_TOP.toFloat(), fill)
