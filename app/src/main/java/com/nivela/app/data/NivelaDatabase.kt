@@ -7,7 +7,7 @@ import androidx.room.RoomDatabase
 
 @Database(
     entities = [GlucoseReadingEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class NivelaDatabase : RoomDatabase() {
@@ -26,7 +26,10 @@ abstract class NivelaDatabase : RoomDatabase() {
                     context.applicationContext,
                     NivelaDatabase::class.java,
                     DATABASE_NAME,
-                ).build().also { instance = it }
+                )
+                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .build()
+                    .also { instance = it }
             }
     }
 }

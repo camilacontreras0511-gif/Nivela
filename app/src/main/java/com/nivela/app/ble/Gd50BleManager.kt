@@ -149,16 +149,29 @@ internal class Gd50BleManager(
     }
 
     /**
-     * Envía el comando RACP `01 01` (historial completo) una vez que las suscripciones
-     * y el Bond bajo demanda han quedado activos.
+     * Envía un comando RACP sobre `0x2A52` una vez que las suscripciones y el Bond están activos.
      */
-    suspend fun requestAllStoredRecords() {
+    suspend fun sendRacpCommand(command: ByteArray) {
         val target = requireNotNull(racpChar) { "Característica RACP (0x2A52) no disponible." }
         writeCharacteristic(
             target,
-            RacpProtocol.reportAllRecords(),
+            command,
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
         ).suspend()
+    }
+
+    /**
+     * Envía el comando RACP `01 01` (historial completo).
+     */
+    suspend fun requestAllStoredRecords() {
+        sendRacpCommand(RacpProtocol.reportAllRecords())
+    }
+
+    /**
+     * Envía el comando RACP `01 02 01 LL HH` (registros con secuencia `<= maxSequence`).
+     */
+    suspend fun requestRecordsUpToSequence(maxSequence: Int) {
+        sendRacpCommand(RacpProtocol.reportUpToSequence(maxSequence))
     }
 
     suspend fun disconnectSafely() {

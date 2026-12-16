@@ -14,9 +14,21 @@ class RacpProtocolTest {
     fun `constructores de comandos RACP generan bytes exactos segun spec`() {
         assertArrayEquals(hex("01 06"), RacpProtocol.reportLastRecord())
         assertArrayEquals(hex("01 01"), RacpProtocol.reportAllRecords())
+        assertArrayEquals(hex("01 02 01 1E 00"), RacpProtocol.reportUpToSequence(30))
+        assertArrayEquals(hex("01 02 01 34 12"), RacpProtocol.reportUpToSequence(0x1234))
         assertArrayEquals(hex("01 03 01 83 00"), RacpProtocol.reportFromSequence(131))
         assertArrayEquals(hex("01 03 01 34 12"), RacpProtocol.reportFromSequence(0x1234))
         assertArrayEquals(hex("04 01"), RacpProtocol.countAllRecords())
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `reportUpToSequence rechaza secuencia negativa`() {
+        RacpProtocol.reportUpToSequence(-1)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `reportUpToSequence rechaza secuencia mayor a uint16`() {
+        RacpProtocol.reportUpToSequence(65536)
     }
 
     @Test(expected = IllegalArgumentException::class)

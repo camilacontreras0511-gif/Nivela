@@ -18,14 +18,15 @@ object ReviewStatus {
 /**
  * Entidad Room para glucometrías manuales e importadas por BLE.
  *
- * Usa índice compuesto no-único en `(deviceId, sequenceNumber)` para soportar:
- * - Lecturas manuales con `deviceId = null` y `sequenceNumber = null`.
- * - Preservación del histórico cuando una secuencia BLE presenta conflicto
- *   (mismo `(deviceId, sequenceNumber)` con distinto valor o fecha base).
+ * Usa índice compuesto en `(deviceId, originalTimestamp, valueMgDl)` para deduplicar
+ * lecturas BLE de forma resistente al desplazamiento de `sequenceNumber` del firmware TaiDoc.
  */
 @Entity(
     tableName = "glucose_readings",
-    indices = [Index(value = ["deviceId", "sequenceNumber"])],
+    indices = [
+        Index(value = ["deviceId", "originalTimestamp", "valueMgDl"]),
+        Index(value = ["deviceId"]),
+    ],
 )
 data class GlucoseReadingEntity(
     @PrimaryKey

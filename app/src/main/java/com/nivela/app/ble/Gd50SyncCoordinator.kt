@@ -4,6 +4,7 @@ import android.content.Context
 import com.nivela.app.ble.protocol.Gd50PacketParser
 import com.nivela.app.ble.protocol.RacpProtocol
 import com.nivela.app.data.GlucoseReadingRepository
+import java.time.LocalDateTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -21,7 +22,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Orquestador del flujo completo de sincronización BLE con el GlucoQuick GD50:
- * permisos/adaptador -> escaneo -> conexión + suscripción secuencial + bond -> RACP `01 01`
+ * permisos/adaptador -> escaneo -> conexión + suscripción secuencial + bond
+ * -> RACP rápido (`<= 30`) con respaldo automático a historial completo (`01 01`)
  * -> parseo y persistencia incremental en Room -> cierre o conservación parcial.
  */
 internal class Gd50SyncCoordinator(
@@ -105,11 +107,7 @@ internal class Gd50SyncCoordinator(
             },
         )
 
-        var newCount = 0
-        var totalCount = 0
-        var latestReadingId: String? = null
-        val parser = Gd50PacketParser()
-        var collectorJob: Job? = null
+        val stats = SyncStats()
 
         try {
             bleManager.resetChannels()
@@ -119,60 +117,62 @@ internal class Gd50SyncCoordinator(
             bleManager.connectAndSubscribe(device, CONNECT_TIMEOUT_MS)
 
             val deviceId = device.address ?: "GD50"
+            val hasPreviousReadings = repository.hasSyncedDevice(deviceId)
             _state.value = BleSyncState.Syncing(receivedCount = 0)
 
-            // Recolección y persistencia incremental en Room conforme llegan paquetes 0x2A18
-            collectorJob = scope.launch {
-                for (payload in bleManager.measurements) {
-                    val parsed = parser.parse(payload)
-                    val outcome = repository.importBleResult(deviceId, parsed)
-                    totalCount += 1
-                    when (outcome) {
-                        is GlucoseReadingRepository.BleImportOutcome.Inserted -> {
-                            newCount += 1
-                            latestReadingId = outcome.reading.id
-                        }
-                        is GlucoseReadingRepository.BleImportOutcome.ConflictRecorded -> {
-                            // Conflicto preservado en Room para revisión.
-                        }
-                        is GlucoseReadingRepository.BleImportOutcome.NeedsReviewRecorded -> {
-                            // Paquete inválido preservado en revisión sin convertir a 0 mg/dL.
-                        }
-                        is GlucoseReadingRepository.BleImportOutcome.DuplicateIgnored -> Unit
+            var finalOutcome: TransferOutcome
+            if (!hasPreviousReadings) {
+                // Primera sincronización: historial completo (`01 01`)
+                finalOutcome = executeRacpBatch(
+                    bleManager = bleManager,
+                    deviceId = deviceId,
+                    command = RacpProtocol.reportAllRecords(),
+                    disconnectSignal = disconnectSignal,
+                    stats = stats,
+                ).outcome
+            } else {
+                // Sincronizaciones posteriores: lote rápido (`<= 30`)
+                val fastBatch = executeRacpBatch(
+                    bleManager = bleManager,
+                    deviceId = deviceId,
+                    command = RacpProtocol.reportUpToSequence(FAST_SYNC_MAX_SEQUENCE),
+                    disconnectSignal = disconnectSignal,
+                    stats = stats,
+                )
+                val shouldFallbackToAll = when (val o = fastBatch.outcome) {
+                    is TransferOutcome.Racp -> when (o.response) {
+                        is RacpProtocol.RacpResponse.Success ->
+                            fastBatch.batchValidNew > 0 && fastBatch.batchValidDuplicate == 0
+                        is RacpProtocol.RacpResponse.NoRecordsFound -> true
+                        is RacpProtocol.RacpResponse.Error ->
+                            o.response.responseCode == RacpProtocol.RESPONSE_OPERATOR_NOT_SUPPORTED ||
+                                o.response.responseCode == RacpProtocol.RESPONSE_INVALID_OPERATOR
+                        else -> false
                     }
-                    if (_state.value is BleSyncState.Syncing) {
-                        _state.value = BleSyncState.Syncing(receivedCount = totalCount)
-                    }
+                    else -> false
+                }
+
+                finalOutcome = if (shouldFallbackToAll) {
+                    executeRacpBatch(
+                        bleManager = bleManager,
+                        deviceId = deviceId,
+                        command = RacpProtocol.reportAllRecords(),
+                        disconnectSignal = disconnectSignal,
+                        stats = stats,
+                    ).outcome
+                } else {
+                    fastBatch.outcome
                 }
             }
 
-            // Solicitar historial completo (`01 01`) automáticamente sin esperar al usuario
-            bleManager.requestAllStoredRecords()
-
-            // Esperar respuesta de cierre en 0x2A52, desconexión inesperada o timeout de 60s
-            val transferOutcome = withTimeoutOrNull(TRANSFER_TIMEOUT_MS) {
-                select<TransferOutcome> {
-                    bleManager.racpResponses.onReceive { response ->
-                        TransferOutcome.Racp(response)
-                    }
-                    disconnectSignal.onAwait { reason ->
-                        TransferOutcome.Disconnected(reason)
-                    }
-                }
-            } ?: TransferOutcome.TimedOut
-
-            // Drenar todos los paquetes ya recibidos en el canal antes de emitir el estado final
-            bleManager.closeMeasurementStream()
-            collectorJob.join()
-
-            when (transferOutcome) {
-                is TransferOutcome.Racp -> when (val response = transferOutcome.response) {
+            when (finalOutcome) {
+                is TransferOutcome.Racp -> when (val response = finalOutcome.response) {
                     is RacpProtocol.RacpResponse.Success -> {
-                        _state.value = if (newCount > 0) {
+                        _state.value = if (stats.newCount > 0) {
                             BleSyncState.Completed(
-                                newCount = newCount,
-                                totalCount = totalCount,
-                                latestReadingId = latestReadingId,
+                                newCount = stats.newCount,
+                                totalCount = stats.totalCount,
+                                latestReadingId = stats.latestReadingId,
                             )
                         } else {
                             BleSyncState.NoNewReadings
@@ -180,13 +180,21 @@ internal class Gd50SyncCoordinator(
                     }
 
                     is RacpProtocol.RacpResponse.NoRecordsFound -> {
-                        _state.value = BleSyncState.NoNewReadings
+                        _state.value = if (stats.newCount > 0) {
+                            BleSyncState.Completed(
+                                newCount = stats.newCount,
+                                totalCount = stats.totalCount,
+                                latestReadingId = stats.latestReadingId,
+                            )
+                        } else {
+                            BleSyncState.NoNewReadings
+                        }
                     }
 
                     is RacpProtocol.RacpResponse.Error -> {
                         val msg = "El glucómetro reportó un error RACP (código ${response.responseCode})."
-                        _state.value = if (newCount > 0) {
-                            BleSyncState.Incomplete(savedCount = newCount, reason = msg)
+                        _state.value = if (stats.newCount > 0) {
+                            BleSyncState.Incomplete(savedCount = stats.newCount, reason = msg)
                         } else {
                             BleSyncState.Error(msg)
                         }
@@ -195,8 +203,8 @@ internal class Gd50SyncCoordinator(
                     is RacpProtocol.RacpResponse.RecordCount,
                     is RacpProtocol.RacpResponse.Invalid -> {
                         val msg = "Respuesta inesperada del glucómetro durante la transferencia."
-                        _state.value = if (newCount > 0) {
-                            BleSyncState.Incomplete(savedCount = newCount, reason = msg)
+                        _state.value = if (stats.newCount > 0) {
+                            BleSyncState.Incomplete(savedCount = stats.newCount, reason = msg)
                         } else {
                             BleSyncState.Error(msg)
                         }
@@ -205,8 +213,8 @@ internal class Gd50SyncCoordinator(
 
                 is TransferOutcome.Disconnected -> {
                     val msg = "Se perdió la conexión con el glucómetro antes de completar la sincronización."
-                    _state.value = if (newCount > 0) {
-                        BleSyncState.Incomplete(savedCount = newCount, reason = msg)
+                    _state.value = if (stats.newCount > 0) {
+                        BleSyncState.Incomplete(savedCount = stats.newCount, reason = msg)
                     } else {
                         BleSyncState.Error(msg)
                     }
@@ -214,37 +222,143 @@ internal class Gd50SyncCoordinator(
 
                 TransferOutcome.TimedOut -> {
                     val msg = "Tiempo de espera agotado (60 s) esperando confirmación del glucómetro."
-                    _state.value = if (newCount > 0) {
-                        BleSyncState.Incomplete(savedCount = newCount, reason = msg)
+                    _state.value = if (stats.newCount > 0) {
+                        BleSyncState.Incomplete(savedCount = stats.newCount, reason = msg)
                     } else {
                         BleSyncState.Error(msg)
                     }
                 }
             }
         } catch (cancel: CancellationException) {
-            withContext(NonCancellable) {
-                bleManager.closeMeasurementStream()
-                collectorJob?.join()
-            }
             _state.value = BleSyncState.Idle
             throw cancel
         } catch (_: Exception) {
-            withContext(NonCancellable) {
-                bleManager.closeMeasurementStream()
-                collectorJob?.join()
-            }
             val msg = "No se pudo completar la conexión con el glucómetro."
-            _state.value = if (newCount > 0) {
-                BleSyncState.Incomplete(savedCount = newCount, reason = msg)
+            _state.value = if (stats.newCount > 0) {
+                BleSyncState.Incomplete(savedCount = stats.newCount, reason = msg)
             } else {
                 BleSyncState.Error(msg)
             }
         } finally {
             withContext(NonCancellable) {
+                bleManager.closeMeasurementStream()
                 bleManager.disconnectSafely()
                 bleManager.close()
             }
         }
+    }
+
+    private suspend fun executeRacpBatch(
+        bleManager: Gd50BleManager,
+        deviceId: String,
+        command: ByteArray,
+        disconnectSignal: CompletableDeferred<Int>,
+        stats: SyncStats,
+    ): BatchResult {
+        val parser = Gd50PacketParser()
+        var batchValidNew = 0
+        var batchValidDuplicate = 0
+
+        suspend fun processPayload(payload: ByteArray) {
+            val parsed = parser.parse(payload)
+            val outcome = repository.importBleResult(deviceId, parsed)
+            stats.totalCount += 1
+            when (outcome) {
+                is GlucoseReadingRepository.BleImportOutcome.Inserted -> {
+                    stats.newCount += 1
+                    batchValidNew += 1
+                    val effectiveTime = outcome.reading.effectiveTimestamp?.let {
+                        runCatching { LocalDateTime.parse(it) }.getOrNull()
+                    }
+                    if (effectiveTime != null &&
+                        (stats.latestReadingTime == null || effectiveTime.isAfter(stats.latestReadingTime))
+                    ) {
+                        stats.latestReadingTime = effectiveTime
+                        stats.latestReadingId = outcome.reading.id
+                    } else if (stats.latestReadingId == null) {
+                        stats.latestReadingId = outcome.reading.id
+                    }
+                }
+                is GlucoseReadingRepository.BleImportOutcome.DuplicateIgnored -> {
+                    if (parsed is Gd50PacketParser.ParseResult.Valid) {
+                        batchValidDuplicate += 1
+                    }
+                }
+                is GlucoseReadingRepository.BleImportOutcome.ConflictRecorded,
+                is GlucoseReadingRepository.BleImportOutcome.NeedsReviewRecorded -> Unit
+            }
+            if (_state.value is BleSyncState.Syncing) {
+                _state.value = BleSyncState.Syncing(receivedCount = stats.totalCount)
+            }
+        }
+
+        bleManager.sendRacpCommand(command)
+
+        var batchOutcome: TransferOutcome? = null
+        val completedWithinTimeout = withTimeoutOrNull(TRANSFER_TIMEOUT_MS) {
+            while (batchOutcome == null) {
+                when (
+                    val event = select<BatchEvent> {
+                        bleManager.measurements.onReceive { BatchEvent.Packet(it) }
+                        bleManager.racpResponses.onReceive { BatchEvent.Racp(it) }
+                        disconnectSignal.onAwait { BatchEvent.Disconnected(it) }
+                    }
+                ) {
+                    is BatchEvent.Packet -> processPayload(event.payload)
+                    is BatchEvent.Racp -> {
+                        // Drenar cualquier notificación 0x2A18 ya encolada antes de la indicación 0x2A52
+                        while (true) {
+                            val pending = bleManager.measurements.tryReceive().getOrNull() ?: break
+                            processPayload(pending)
+                        }
+                        batchOutcome = TransferOutcome.Racp(event.response)
+                    }
+                    is BatchEvent.Disconnected -> {
+                        while (true) {
+                            val pending = bleManager.measurements.tryReceive().getOrNull() ?: break
+                            processPayload(pending)
+                        }
+                        batchOutcome = TransferOutcome.Disconnected(event.reason)
+                    }
+                }
+            }
+            true
+        }
+
+        val resolvedOutcome = if (completedWithinTimeout == null) {
+            while (true) {
+                val pending = bleManager.measurements.tryReceive().getOrNull() ?: break
+                processPayload(pending)
+            }
+            TransferOutcome.TimedOut
+        } else {
+            batchOutcome ?: TransferOutcome.TimedOut
+        }
+
+        return BatchResult(
+            outcome = resolvedOutcome,
+            batchValidNew = batchValidNew,
+            batchValidDuplicate = batchValidDuplicate,
+        )
+    }
+
+    private class SyncStats {
+        var newCount: Int = 0
+        var totalCount: Int = 0
+        var latestReadingId: String? = null
+        var latestReadingTime: LocalDateTime? = null
+    }
+
+    private data class BatchResult(
+        val outcome: TransferOutcome,
+        val batchValidNew: Int,
+        val batchValidDuplicate: Int,
+    )
+
+    private sealed interface BatchEvent {
+        data class Packet(val payload: ByteArray) : BatchEvent
+        data class Racp(val response: RacpProtocol.RacpResponse) : BatchEvent
+        data class Disconnected(val reason: Int) : BatchEvent
     }
 
     private sealed interface TransferOutcome {
@@ -254,6 +368,7 @@ internal class Gd50SyncCoordinator(
     }
 
     companion object {
+        const val FAST_SYNC_MAX_SEQUENCE = 30
         private const val SCAN_TIMEOUT_MS = 15_000L
         private const val CONNECT_TIMEOUT_MS = 20_000L
         private const val TRANSFER_TIMEOUT_MS = 60_000L

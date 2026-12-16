@@ -77,8 +77,8 @@ internal class GlucoseReadingRepository(
 
     /**
      * Importa el resultado de [Gd50PacketParser.parse] aplicando:
-     * - Deduplicación idempotente por `(deviceId, sequenceNumber)` cuando valor y fecha base coinciden.
-     * - Detección de conflicto sin sobrescribir el registro original cuando difieren valor o fecha base.
+     * - Deduplicación idempotente por `(deviceId, originalTimestamp, valueMgDl)`, resistente al
+     *   desplazamiento (+1) de `sequenceNumber` del firmware TaiDoc al agregar tomas nuevas.
      * - Registro separado en `NEEDS_REVIEW` cuando el paquete BLE es inválido (nunca 0 mg/dL ni hora actual).
      */
     suspend fun importBleResult(
@@ -88,14 +88,9 @@ internal class GlucoseReadingRepository(
         return when (parseResult) {
             is Gd50PacketParser.ParseResult.NeedsReview -> {
                 val reasonText = "${parseResult.reason.name}: ${parseResult.detail}"
-                if (parseResult.sequenceNumber != null) {
-                    val existing = dao.findByDeviceAndSequence(deviceId, parseResult.sequenceNumber)
-                    val sameReview = existing.firstOrNull {
-                        it.reviewStatus == ReviewStatus.NEEDS_REVIEW && it.reviewReason == reasonText
-                    }
-                    if (sameReview != null) {
-                        return BleImportOutcome.DuplicateIgnored(sameReview.id)
-                    }
+                val sameReview = dao.findNeedsReviewByReason(deviceId, reasonText)
+                if (sameReview != null) {
+                    return BleImportOutcome.DuplicateIgnored(sameReview.id)
                 }
                 val reviewEntity = GlucoseReadingEntity(
                     id = idGenerator(),
@@ -116,37 +111,13 @@ internal class GlucoseReadingRepository(
             is Gd50PacketParser.ParseResult.Valid -> {
                 val m = parseResult.measurement
                 val isoOriginal = m.deviceTime.toString()
-                val existing = dao.findByDeviceAndSequence(deviceId, m.sequenceNumber)
-
-                val identical = existing.firstOrNull {
-                    it.valueMgDl == m.glucoseMgDl && it.originalTimestamp == isoOriginal
-                }
-                if (identical != null) {
-                    return BleImportOutcome.DuplicateIgnored(identical.id)
-                }
-
-                val existingValidOrOther = existing.firstOrNull()
-                if (existingValidOrOther != null) {
-                    val conflictEntity = GlucoseReadingEntity(
-                        id = idGenerator(),
-                        deviceId = deviceId,
-                        sequenceNumber = m.sequenceNumber,
-                        valueMgDl = m.glucoseMgDl,
-                        originalTimestamp = isoOriginal,
-                        effectiveTimestamp = isoOriginal,
-                        importedAt = clockMillis(),
-                        origin = ReadingOrigin.GD50,
-                        sampleType = m.sampleType,
-                        sampleLocation = m.sampleLocation,
-                        timeOffsetMinutes = m.timeOffsetMinutes,
-                        reviewStatus = ReviewStatus.CONFLICT,
-                        reviewReason = "Conflicto de secuencia con registro existente (${existingValidOrOther.id}).",
-                    )
-                    dao.insert(conflictEntity)
-                    return BleImportOutcome.ConflictRecorded(
-                        reading = conflictEntity,
-                        existingId = existingValidOrOther.id,
-                    )
+                val existing = dao.findByDeviceAndMeasurement(
+                    deviceId = deviceId,
+                    originalTimestamp = isoOriginal,
+                    valueMgDl = m.glucoseMgDl,
+                )
+                if (existing != null) {
+                    return BleImportOutcome.DuplicateIgnored(existing.id)
                 }
 
                 val entity = GlucoseReadingEntity(
@@ -168,6 +139,9 @@ internal class GlucoseReadingRepository(
             }
         }
     }
+
+    suspend fun hasSyncedDevice(deviceId: String): Boolean =
+        dao.hasValidReadingsForDevice(deviceId)
 
     /**
      * Actualiza campos editables por la usuaria sin modificar nunca `originalTimestamp`.

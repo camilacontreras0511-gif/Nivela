@@ -18,6 +18,7 @@ object RacpProtocol {
     // Operadores
     private const val OPERATOR_NULL = 0x00
     private const val OPERATOR_ALL_RECORDS: Byte = 0x01
+    private const val OPERATOR_LESS_THAN_OR_EQUAL: Byte = 0x02
     private const val OPERATOR_GREATER_THAN_OR_EQUAL: Byte = 0x03
     private const val OPERATOR_LAST_RECORD: Byte = 0x06
 
@@ -50,6 +51,24 @@ object RacpProtocol {
         OP_REPORT_STORED_RECORDS,
         OPERATOR_ALL_RECORDS,
     )
+
+    /**
+     * `01 02 01 LL HH`: Solicita registros hasta [maxSequence] inclusive (`<=`).
+     */
+    fun reportUpToSequence(maxSequence: Int): ByteArray {
+        require(maxSequence in 0..0xFFFF) {
+            "maxSequence debe estar en 0..65535 (recibido: $maxSequence)."
+        }
+        val low = (maxSequence and 0xFF).toByte()
+        val high = ((maxSequence ushr 8) and 0xFF).toByte()
+        return byteArrayOf(
+            OP_REPORT_STORED_RECORDS,
+            OPERATOR_LESS_THAN_OR_EQUAL,
+            FILTER_TYPE_SEQUENCE_NUMBER,
+            low,
+            high,
+        )
+    }
 
     /**
      * `01 03 01 LL HH`: Solicita registros desde [sequenceNumber] inclusive (`>=`).

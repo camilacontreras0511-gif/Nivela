@@ -526,7 +526,9 @@ private fun NivelaApp() {
                             onStart = { startBleSync() },
                             onViewReading = { latestId ->
                                 val target = latestId?.let { id -> entries.firstOrNull { it.id == id } }
-                                    ?: persistedReadings.firstOrNull { it.origin == PreviewOrigin.GD50 }
+                                    ?: persistedReadings
+                                        .filter { it.origin == PreviewOrigin.GD50 }
+                                        .maxByOrNull { it.effectiveAt }
                                 if (target != null) {
                                     openDetail(target)
                                 } else {

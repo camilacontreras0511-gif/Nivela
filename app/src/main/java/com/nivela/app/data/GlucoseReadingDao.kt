@@ -18,14 +18,41 @@ interface GlucoseReadingDao {
     @Query(
         """
         SELECT * FROM glucose_readings
-        WHERE deviceId = :deviceId AND sequenceNumber = :sequenceNumber
-        ORDER BY importedAt ASC
+        WHERE deviceId = :deviceId
+          AND originalTimestamp = :originalTimestamp
+          AND valueMgDl = :valueMgDl
+        LIMIT 1
         """,
     )
-    suspend fun findByDeviceAndSequence(
+    suspend fun findByDeviceAndMeasurement(
         deviceId: String,
-        sequenceNumber: Int,
-    ): List<GlucoseReadingEntity>
+        originalTimestamp: String,
+        valueMgDl: Int,
+    ): GlucoseReadingEntity?
+
+    @Query(
+        """
+        SELECT * FROM glucose_readings
+        WHERE deviceId = :deviceId
+          AND reviewStatus = 'NEEDS_REVIEW'
+          AND reviewReason = :reviewReason
+        LIMIT 1
+        """,
+    )
+    suspend fun findNeedsReviewByReason(
+        deviceId: String,
+        reviewReason: String,
+    ): GlucoseReadingEntity?
+
+    @Query(
+        """
+        SELECT EXISTS(
+            SELECT 1 FROM glucose_readings
+            WHERE deviceId = :deviceId AND reviewStatus = 'OK'
+        )
+        """,
+    )
+    suspend fun hasValidReadingsForDevice(deviceId: String): Boolean
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(reading: GlucoseReadingEntity)

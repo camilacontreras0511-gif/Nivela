@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -26,13 +27,29 @@ class GlucoseReadingRepositoryTest {
         override suspend fun findById(id: String): GlucoseReadingEntity? =
             items.value.firstOrNull { it.id == id }
 
-        override suspend fun findByDeviceAndSequence(
+        override suspend fun findByDeviceAndMeasurement(
             deviceId: String,
-            sequenceNumber: Int,
-        ): List<GlucoseReadingEntity> =
-            items.value
-                .filter { it.deviceId == deviceId && it.sequenceNumber == sequenceNumber }
-                .sortedBy { it.importedAt }
+            originalTimestamp: String,
+            valueMgDl: Int,
+        ): GlucoseReadingEntity? =
+            items.value.firstOrNull {
+                it.deviceId == deviceId &&
+                    it.originalTimestamp == originalTimestamp &&
+                    it.valueMgDl == valueMgDl
+            }
+
+        override suspend fun findNeedsReviewByReason(
+            deviceId: String,
+            reviewReason: String,
+        ): GlucoseReadingEntity? =
+            items.value.firstOrNull {
+                it.deviceId == deviceId &&
+                    it.reviewStatus == ReviewStatus.NEEDS_REVIEW &&
+                    it.reviewReason == reviewReason
+            }
+
+        override suspend fun hasValidReadingsForDevice(deviceId: String): Boolean =
+            items.value.any { it.deviceId == deviceId && it.reviewStatus == ReviewStatus.OK }
 
         override suspend fun insert(reading: GlucoseReadingEntity) {
             check(items.value.none { it.id == reading.id }) { "Duplicate PK ${reading.id}" }
@@ -121,49 +138,47 @@ class GlucoseReadingRepositoryTest {
     }
 
     @Test
-    fun `importacion BLE deduplica por deviceId y sequenceNumber cuando valor y fecha coinciden`() = runBlocking {
+    fun `desplazamiento de sequenceNumber +1 en GD50 inserta solo la toma nueva sin falsos conflictos ni duplicados`() = runBlocking {
         val dao = FakeGlucoseReadingDao()
         var now = 2_000L
         val repo = GlucoseReadingRepository(dao, clockMillis = { now += 100; now })
         val device = "C0:26:DA:3E:FF:65"
-        val time = LocalDateTime.of(2026, 2, 25, 10, 14, 0)
 
-        val first = repo.importBleResult(device, validResult(seq = 131, glucoseMgDl = 112, time = time))
-        assertTrue(first is GlucoseReadingRepository.BleImportOutcome.Inserted)
+        val t1 = LocalDateTime.of(2026, 2, 25, 10, 14, 0) // seq 131 -> luego 132
+        val t2 = LocalDateTime.of(2026, 2, 23, 22, 18, 0) // seq 132 -> luego 133
+        val t3 = LocalDateTime.of(2026, 2, 23, 0, 48, 0)  // seq 133 -> luego 134
+        val tNew = LocalDateTime.of(2026, 2, 25, 14, 30, 0) // nueva toma en seq 131
 
-        val duplicate = repo.importBleResult(device, validResult(seq = 131, glucoseMgDl = 112, time = time))
-        assertTrue(duplicate is GlucoseReadingRepository.BleImportOutcome.DuplicateIgnored)
+        assertFalse(repo.hasSyncedDevice(device))
 
-        assertEquals(1, repo.observeValidReadings().first().size)
+        // Primera sincronización: 3 lecturas iniciales
+        assertTrue(repo.importBleResult(device, validResult(131, 112, t1)) is GlucoseReadingRepository.BleImportOutcome.Inserted)
+        assertTrue(repo.importBleResult(device, validResult(132, 272, t2)) is GlucoseReadingRepository.BleImportOutcome.Inserted)
+        assertTrue(repo.importBleResult(device, validResult(133, 182, t3)) is GlucoseReadingRepository.BleImportOutcome.Inserted)
+        assertTrue(repo.hasSyncedDevice(device))
+
+        // Segunda sincronización tras tomar 1 lectura nueva:
+        // todas las lecturas previas se desplazaron +1 en sequenceNumber.
+        val sync2Outcomes = listOf(
+            repo.importBleResult(device, validResult(131, 128, tNew)), // nueva en índice bajo
+            repo.importBleResult(device, validResult(132, 112, t1)),   // desplazada (antes 131)
+            repo.importBleResult(device, validResult(133, 272, t2)),   // desplazada (antes 132)
+            repo.importBleResult(device, validResult(134, 182, t3)),   // desplazada (antes 133)
+        )
+
+        val inserted = sync2Outcomes.filterIsInstance<GlucoseReadingRepository.BleImportOutcome.Inserted>()
+        val duplicates = sync2Outcomes.filterIsInstance<GlucoseReadingRepository.BleImportOutcome.DuplicateIgnored>()
+        val conflicts = sync2Outcomes.filterIsInstance<GlucoseReadingRepository.BleImportOutcome.ConflictRecorded>()
+
+        assertEquals(1, inserted.size)
+        assertEquals(128, inserted.first().reading.valueMgDl)
+        assertEquals(tNew.toString(), inserted.first().reading.originalTimestamp)
+        assertEquals(3, duplicates.size)
+        assertEquals(0, conflicts.size)
+
+        val allValid = repo.observeValidReadings().first()
+        assertEquals(4, allValid.size)
         assertEquals(0, repo.observeReadingsNeedingReview().first().size)
-    }
-
-    @Test
-    fun `conflicto en misma secuencia guarda CONFLICT sin sobrescribir el registro original`() = runBlocking {
-        val dao = FakeGlucoseReadingDao()
-        var now = 3_000L
-        val repo = GlucoseReadingRepository(dao, clockMillis = { now += 100; now })
-        val device = "C0:26:DA:3E:FF:65"
-        val time = LocalDateTime.of(2026, 2, 25, 10, 14, 0)
-
-        val first = repo.importBleResult(device, validResult(seq = 131, glucoseMgDl = 112, time = time))
-        val originalId = (first as GlucoseReadingRepository.BleImportOutcome.Inserted).reading.id
-
-        // Misma secuencia 131 pero valor distinto (140 mg/dL)
-        val conflict = repo.importBleResult(device, validResult(seq = 131, glucoseMgDl = 140, time = time))
-        assertTrue(conflict is GlucoseReadingRepository.BleImportOutcome.ConflictRecorded)
-        assertEquals(originalId, (conflict as GlucoseReadingRepository.BleImportOutcome.ConflictRecorded).existingId)
-
-        // El registro original sigue intacto en lecturas válidas
-        val valid = repo.observeValidReadings().first()
-        assertEquals(1, valid.size)
-        assertEquals(112, valid.first().value)
-
-        // El conflicto queda expuesto por separado en revisión
-        val review = repo.observeReadingsNeedingReview().first()
-        assertEquals(1, review.size)
-        assertEquals(ReviewStatus.CONFLICT, review.first().reviewStatus)
-        assertEquals(140, review.first().valueMgDl)
     }
 
     @Test
@@ -180,6 +195,10 @@ class GlucoseReadingRepositoryTest {
 
         val outcome = repo.importBleResult(device, needsReview)
         assertTrue(outcome is GlucoseReadingRepository.BleImportOutcome.NeedsReviewRecorded)
+
+        // Reimportar el mismo error es idempotente
+        val duplicateReview = repo.importBleResult(device, needsReview)
+        assertTrue(duplicateReview is GlucoseReadingRepository.BleImportOutcome.DuplicateIgnored)
 
         // No debe aparecer en PreviewReading
         assertEquals(0, repo.observeValidReadings().first().size)
