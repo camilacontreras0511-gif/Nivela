@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -43,17 +44,27 @@ internal class Gd50Scanner(private val context: Context) {
 
     fun isBluetoothEnabled(): Boolean = getAdapter()?.isEnabled == true
 
-    private fun getAdapter(): BluetoothAdapter? {
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        return manager?.adapter
-    }
+    private fun getBluetoothManager(): BluetoothManager? =
+        context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+
+    private fun getAdapter(): BluetoothAdapter? = getBluetoothManager()?.adapter
 
     @SuppressLint("MissingPermission")
-    suspend fun scanForGd50(timeoutMs: Long = DEFAULT_SCAN_TIMEOUT_MS): ScanOutcome {
+    suspend fun scanForGd50(
+        timeoutMs: Long = DEFAULT_SCAN_TIMEOUT_MS,
+        knownDeviceIds: Set<String> = emptySet(),
+    ): ScanOutcome {
         if (!hasBlePermissions()) return ScanOutcome.MissingPermissions
 
-        val adapter = getAdapter() ?: return ScanOutcome.BleNotSupported
+        val manager = getBluetoothManager() ?: return ScanOutcome.BleNotSupported
+        val adapter = manager.adapter ?: return ScanOutcome.BleNotSupported
         if (!adapter.isEnabled) return ScanOutcome.BluetoothDisabled
+
+        // Si el GD50 ya mantiene una conexión GATT activa, deja de emitir advertising:
+        // reutilizarlo directamente sin depender del escaneo.
+        findConnectedGd50(manager, knownDeviceIds)?.let { connected ->
+            return ScanOutcome.Found(connected)
+        }
 
         val scanner = adapter.bluetoothLeScanner ?: return ScanOutcome.BleNotSupported
 
@@ -115,6 +126,24 @@ internal class Gd50Scanner(private val context: Context) {
         }
 
         return result ?: ScanOutcome.NotFound
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun findConnectedGd50(
+        manager: BluetoothManager,
+        knownDeviceIds: Set<String>,
+    ): BluetoothDevice? {
+        return try {
+            manager.getConnectedDevices(BluetoothProfile.GATT).firstOrNull { device ->
+                val matchesName = device.name?.equals(GattUuids.GD50_DEVICE_NAME, ignoreCase = true) == true
+                val matchesKnownMac = device.address != null && knownDeviceIds.any {
+                    it.equals(device.address, ignoreCase = true)
+                }
+                matchesName || matchesKnownMac
+            }
+        } catch (_: SecurityException) {
+            null
+        }
     }
 
     @SuppressLint("MissingPermission")

@@ -1,5 +1,6 @@
 package com.nivela.app.ble
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
@@ -8,6 +9,8 @@ import com.nivela.app.ble.protocol.GattUuids
 import com.nivela.app.ble.protocol.RacpProtocol
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import no.nordicsemi.android.ble.BleManager
 import no.nordicsemi.android.ble.ktx.suspend
 import no.nordicsemi.android.ble.observer.BondingObserver
@@ -27,6 +30,8 @@ internal class Gd50BleManager(
     private val onUnexpectedDisconnect: (reason: Int) -> Unit,
 ) : BleManager(context) {
 
+    @Volatile
+    private var activeGatt: BluetoothGatt? = null
     private var glucoseMeasurementChar: BluetoothGattCharacteristic? = null
     private var glucoseContextChar: BluetoothGattCharacteristic? = null
     private var racpChar: BluetoothGattCharacteristic? = null
@@ -84,6 +89,7 @@ internal class Gd50BleManager(
     }
 
     override fun isRequiredServiceSupported(gatt: BluetoothGatt): Boolean {
+        activeGatt = gatt
         val service = gatt.getService(GattUuids.GLUCOSE_SERVICE) ?: return false
         glucoseMeasurementChar = service.getCharacteristic(GattUuids.GLUCOSE_MEASUREMENT)
         glucoseContextChar = service.getCharacteristic(GattUuids.GLUCOSE_MEASUREMENT_CONTEXT)
@@ -130,6 +136,7 @@ internal class Gd50BleManager(
     }
 
     override fun onServicesInvalidated() {
+        activeGatt = null
         glucoseMeasurementChar = null
         glucoseContextChar = null
         racpChar = null
@@ -144,7 +151,6 @@ internal class Gd50BleManager(
         connect(device)
             .useAutoConnect(false)
             .timeout(timeoutMs)
-            .retry(1, 200)
             .suspend()
     }
 
@@ -174,13 +180,54 @@ internal class Gd50BleManager(
         sendRacpCommand(RacpProtocol.abortOperation())
     }
 
-    suspend fun disconnectSafely() {
+    /**
+     * Deshabilita notificaciones locales, limpia la cola pendiente de Nordic, garantiza que
+     * `BluetoothGatt.disconnect()` se envíe realmente al enlace físico (incluso si una operación
+     * en curso como `03 00` dejó bloqueada la cola interna de `BleManager`) y finalmente libera
+     * los recursos GATT con `close()`.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun disconnectAndCloseSafely(timeoutMs: Long = DISCONNECT_TIMEOUT_MS) {
+        val gatt = activeGatt
         try {
-            if (isConnected) {
+            // 1. Detener recepción local de notificaciones/indicaciones inmediatamente
+            if (gatt != null) {
+                glucoseMeasurementChar?.let { gatt.setCharacteristicNotification(it, false) }
+                glucoseContextChar?.let { gatt.setCharacteristicNotification(it, false) }
+                racpChar?.let { gatt.setCharacteristicNotification(it, false) }
+            }
+
+            // 2. Vaciar operaciones pendientes en la cola secuencial de Nordic
+            cancelQueue()
+
+            // 3. Intentar desconexión limpia por Nordic BleManager
+            val disconnectedByManager = withTimeoutOrNull(timeoutMs) {
                 disconnect().suspend()
+                true
+            } == true
+
+            // 4. Si una operación en curso (mRequest) bloqueó disconnect() en Nordic
+            // o el enlace sigue activo, forzar BluetoothGatt.disconnect() antes de close()
+            // para que Android envíe LL_TERMINATE_IND al GD50 y apague el LED azul de inmediato.
+            if (!disconnectedByManager || isConnected) {
+                gatt?.disconnect()
+                delay(FORCED_DISCONNECT_GRACE_MS)
             }
         } catch (_: Exception) {
-            // Ignorar errores al cerrar una conexión ya caída.
+            runCatching { gatt?.disconnect() }
+            delay(FORCED_DISCONNECT_GRACE_MS)
+        } finally {
+            activeGatt = null
+            try {
+                close()
+            } catch (_: Exception) {
+                // Ignorar errores al liberar recursos GATT.
+            }
         }
+    }
+
+    companion object {
+        private const val DISCONNECT_TIMEOUT_MS = 1_500L
+        private const val FORCED_DISCONNECT_GRACE_MS = 250L
     }
 }

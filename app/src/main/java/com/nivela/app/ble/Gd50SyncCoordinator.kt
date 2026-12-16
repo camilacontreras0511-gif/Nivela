@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -41,6 +43,7 @@ internal class Gd50SyncCoordinator(
     private val _state = MutableStateFlow<BleSyncState>(BleSyncState.Idle)
     val state: StateFlow<BleSyncState> = _state.asStateFlow()
 
+    private val syncMutex = Mutex()
     private var activeJob: Job? = null
 
     fun hasBlePermissions(): Boolean = scanner.hasBlePermissions()
@@ -58,7 +61,11 @@ internal class Gd50SyncCoordinator(
     fun startSync() {
         if (activeJob?.isActive == true) return
         activeJob = scope.launch {
-            runSyncFlow()
+            // Serializa el ciclo de vida: espera a que cualquier Gd50BleManager previo
+            // termine su disconnectAndCloseSafely() antes de crear una nueva instancia.
+            syncMutex.withLock {
+                runSyncFlow()
+            }
         }
     }
 
@@ -68,6 +75,11 @@ internal class Gd50SyncCoordinator(
     private fun markFullSyncCompleted(deviceId: String) {
         syncPrefs.edit().putBoolean(KEY_FULL_SYNC_PREFIX + deviceId, true).apply()
     }
+
+    private fun knownDeviceIds(): Set<String> =
+        syncPrefs.all.keys
+            .filter { it.startsWith(KEY_FULL_SYNC_PREFIX) }
+            .mapTo(hashSetOf()) { it.removePrefix(KEY_FULL_SYNC_PREFIX) }
 
     private suspend fun runSyncFlow() {
         if (!scanner.hasBlePermissions()) {
@@ -80,7 +92,7 @@ internal class Gd50SyncCoordinator(
         }
 
         _state.value = BleSyncState.Scanning
-        val device = when (val scan = scanner.scanForGd50(SCAN_TIMEOUT_MS)) {
+        val device = when (val scan = scanner.scanForGd50(SCAN_TIMEOUT_MS, knownDeviceIds())) {
             is Gd50Scanner.ScanOutcome.Found -> scan.device
             Gd50Scanner.ScanOutcome.MissingPermissions -> {
                 _state.value = BleSyncState.Error("Faltan permisos de Bluetooth para buscar el glucómetro.")
@@ -212,8 +224,7 @@ internal class Gd50SyncCoordinator(
         } finally {
             withContext(NonCancellable) {
                 bleManager.closeMeasurementStream()
-                bleManager.disconnectSafely()
-                bleManager.close()
+                bleManager.disconnectAndCloseSafely()
             }
         }
     }
@@ -362,6 +373,6 @@ internal class Gd50SyncCoordinator(
         private const val SCAN_TIMEOUT_MS = 15_000L
         private const val CONNECT_TIMEOUT_MS = 20_000L
         private const val TRANSFER_TIMEOUT_MS = 60_000L
-        private const val ABORT_TIMEOUT_MS = 1_000L
+        private const val ABORT_TIMEOUT_MS = 500L
     }
 }
