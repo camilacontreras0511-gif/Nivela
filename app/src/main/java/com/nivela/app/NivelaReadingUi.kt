@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.nivela.app.ble.BleSyncState
 import java.io.Serializable
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -36,7 +37,7 @@ import java.util.Locale
 internal enum class PreviewOrigin(val label: String) {
     SAMPLE("Ejemplo"),
     MANUAL("Manual"),
-    GD50("GlucoQuick GD50 · Simulado"),
+    GD50("GlucoQuick GD50"),
 }
 
 // Estado de interfaz para la demo. El almacenamiento de mediciones se conecta aparte.
@@ -62,10 +63,6 @@ internal data class PreviewReading(
 }
 
 internal data class PreviewDateRange(val start: LocalDate, val end: LocalDate) : Serializable
-
-internal enum class SyncPreview {
-    READY, SEARCHING, SEARCHING_WITHOUT_DEVICE, RECEIVED, ALREADY_RECEIVED, NO_DEVICE,
-}
 
 private val DateFormat = DateTimeFormatter.ofPattern("d MMM uuuu", Locale.forLanguageTag("es-CO"))
 private val ClockFormat = DateTimeFormatter.ofPattern("h:mm", Locale.US)
@@ -269,26 +266,33 @@ internal fun ReadingDetail(
 
 @Composable
 internal fun SyncDemoPanel(
-    state: SyncPreview,
-    onStart: (Boolean) -> Unit,
-    onViewReading: () -> Unit,
+    state: BleSyncState,
+    onStart: () -> Unit,
+    onViewReading: (String?) -> Unit,
     onRegisterManually: () -> Unit,
     onBack: () -> Unit,
 ) {
+    val inProgress = state is BleSyncState.Scanning ||
+        state is BleSyncState.Connecting ||
+        state is BleSyncState.Bonding ||
+        state is BleSyncState.Syncing
+
     Text("Sincronizar glucómetro", style = MaterialTheme.typography.headlineSmall)
     Text(
-        "Simulación · GlucoQuick GD50",
+        "GlucoQuick GD50",
         style = MaterialTheme.typography.labelLarge,
         color = MaterialTheme.colorScheme.primary,
     )
     when (state) {
-        SyncPreview.READY -> {
-            Button(onClick = { onStart(true) }, modifier = Modifier.fillMaxWidth()) { Text("Simular sincronización") }
-            OutlinedButton(onClick = { onStart(false) }, modifier = Modifier.fillMaxWidth()) {
-                Text("Simular sin conexión")
+        BleSyncState.Idle -> {
+            Button(onClick = onStart, modifier = Modifier.fillMaxWidth()) {
+                Text("Sincronizar ahora")
+            }
+            OutlinedButton(onClick = onRegisterManually, modifier = Modifier.fillMaxWidth()) {
+                Text("Registro manual")
             }
         }
-        SyncPreview.SEARCHING, SyncPreview.SEARCHING_WITHOUT_DEVICE -> {
+        BleSyncState.Scanning -> {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -297,20 +301,95 @@ internal fun SyncDemoPanel(
                 Text("Buscando glucómetro…", style = MaterialTheme.typography.bodyMedium)
             }
         }
-        SyncPreview.RECEIVED, SyncPreview.ALREADY_RECEIVED -> {
-            Text(
-                if (state == SyncPreview.RECEIVED) "Lectura recibida" else "La lectura de prueba ya está en Historial.",
-                style = MaterialTheme.typography.titleMedium,
-            )
-            Button(onClick = onViewReading, modifier = Modifier.fillMaxWidth()) { Text("Revisar lectura") }
+        BleSyncState.Connecting -> {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator()
+                Text("Conectando con GlucoQuick GD50…", style = MaterialTheme.typography.bodyMedium)
+            }
         }
-        SyncPreview.NO_DEVICE -> {
-            Text("Glucómetro sin conexión", style = MaterialTheme.typography.titleMedium)
-            Button(onClick = { onStart(true) }, modifier = Modifier.fillMaxWidth()) { Text("Reintentar") }
-            OutlinedButton(onClick = onRegisterManually, modifier = Modifier.fillMaxWidth()) { Text("Registro manual") }
+        BleSyncState.Bonding -> {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator()
+                Text(
+                    "Vinculando glucómetro… Acepta la solicitud en pantalla si aparece.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+        is BleSyncState.Syncing -> {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator()
+                val label = if (state.receivedCount > 0) {
+                    "Descargando lecturas (${state.receivedCount})…"
+                } else {
+                    "Descargando lecturas…"
+                }
+                Text(label, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        is BleSyncState.Completed -> {
+            val summary = if (state.newCount == 1) {
+                "1 lectura nueva guardada"
+            } else {
+                "${state.newCount} lecturas nuevas guardadas"
+            }
+            Text(summary, style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Total recibidas del equipo: ${state.totalCount}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+                onClick = { onViewReading(state.latestReadingId) },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Revisar lectura") }
+        }
+        BleSyncState.NoNewReadings -> {
+            Text("Sin lecturas nuevas", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Las mediciones del glucómetro ya están en tu historial.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(onClick = onStart, modifier = Modifier.fillMaxWidth()) {
+                Text("Volver a buscar")
+            }
+        }
+        is BleSyncState.Incomplete -> {
+            Text("Sincronización incompleta", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Se guardaron ${state.savedCount} lecturas. ${state.reason}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(onClick = onStart, modifier = Modifier.fillMaxWidth()) { Text("Reintentar") }
+            OutlinedButton(onClick = onRegisterManually, modifier = Modifier.fillMaxWidth()) {
+                Text("Registro manual")
+            }
+        }
+        is BleSyncState.Error -> {
+            Text("No se pudo sincronizar", style = MaterialTheme.typography.titleMedium)
+            Text(
+                state.reason,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(onClick = onStart, modifier = Modifier.fillMaxWidth()) { Text("Reintentar") }
+            OutlinedButton(onClick = onRegisterManually, modifier = Modifier.fillMaxWidth()) {
+                Text("Registro manual")
+            }
         }
     }
     TextButton(onClick = onBack) {
-        Text(if (state == SyncPreview.SEARCHING || state == SyncPreview.SEARCHING_WITHOUT_DEVICE) "Cancelar" else "Cerrar")
+        Text(if (inProgress) "Cancelar" else "Cerrar")
     }
 }
