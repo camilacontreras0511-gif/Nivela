@@ -79,9 +79,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import com.nivela.app.ble.BleSyncState
 import com.nivela.app.ble.Gd50SyncCoordinator
 import com.nivela.app.data.GlucoseReadingRepository
 import com.nivela.app.data.NivelaDatabase
+import com.nivela.app.domain.MomentSuggester
+import com.nivela.app.domain.MomentSuggestion
 import java.io.IOException
 import java.time.Instant
 import java.time.LocalDate
@@ -168,13 +171,25 @@ private val PreviousExamples = listOf(
     Moment.AFTER_BREAKFAST to Reading(140, LocalTime.of(9, 15)),
 )
 
+private val SpanishColombia = Locale.forLanguageTag("es-CO")
+private val TodayDateFormat = DateTimeFormatter.ofPattern("EEEE, d 'de' MMMM", SpanishColombia)
+
 private val ExampleDate = LocalDate.of(2026, 12, 11)
 private val PreviousDate = ExampleDate.minusDays(1)
 
-private const val ExampleDay = "Viernes, 11 de diciembre"
-
 private val PendingExample = Reading(146, LocalTime.of(14, 42))
-private val SuggestedMoment = Moment.AFTER_LUNCH
+
+private fun activeDate(): LocalDate = if (BuildConfig.IS_DEMO) ExampleDate else LocalDate.now()
+
+private fun LocalDate.todayLabel(): String =
+    format(TodayDateFormat).replaceFirstChar { it.titlecase(SpanishColombia) }
+
+private fun Moment.confirmationQuestion(): String =
+    if (this == Moment.FASTING) {
+        "¿Fue en ayunas?"
+    } else {
+        "¿Fue ${title.replaceFirstChar { it.lowercase(SpanishColombia) }}?"
+    }
 
 private enum class MainTab(val label: String) {
     TODAY("Hoy"),
@@ -232,7 +247,7 @@ private fun NivelaApp() {
     var mealDraftTitle by rememberSaveable { mutableStateOf<String?>(null) }
     var saveFailed by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
-    val store = remember(context) { DemoReadingStore(context) }
+    val store = remember(context) { if (BuildConfig.IS_DEMO) DemoReadingStore(context) else null }
     val repository = remember(context) {
         GlucoseReadingRepository(NivelaDatabase.getInstance(context).glucoseReadingDao())
     }
@@ -259,17 +274,23 @@ private fun NivelaApp() {
     var savedReading by remember { mutableStateOf<DemoReadingDetails?>(null) }
     var pendingReading by remember { mutableStateOf<PreviewReading?>(null) }
     var isSaving by remember { mutableStateOf(false) }
+    var lastHandledSyncReadingId by rememberSaveable { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(store) { savedReading = withContext(Dispatchers.IO) { store.load() } }
+    LaunchedEffect(store) {
+        if (BuildConfig.IS_DEMO && store != null) {
+            savedReading = withContext(Dispatchers.IO) { store.load() }
+        }
+    }
     val saved = savedReading
-    if (saved == null) {
+    if (BuildConfig.IS_DEMO && saved == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator()
         }
         return
     }
 
-    val entries = (sampleReadings(saved) + listOfNotNull(pendingReading) + session + persistedReadings)
+    val demoEntries = if (BuildConfig.IS_DEMO && saved != null) sampleReadings(saved) else emptyList()
+    val entries = (demoEntries + listOfNotNull(pendingReading) + session + persistedReadings)
         .associateBy { it.id }
         .values
         .toList()
@@ -325,7 +346,7 @@ private fun NivelaApp() {
             }
             return
         }
-        if (entry.id != MAIN_SAMPLE_ID || entry.details == saved) {
+        if (!BuildConfig.IS_DEMO || store == null || entry.id != MAIN_SAMPLE_ID || entry.details == saved) {
             upsert(entry)
             panel = nextPanel
             return
@@ -353,13 +374,35 @@ private fun NivelaApp() {
         panel = Panel.DETAIL
     }
 
+    fun openConfirm(readingId: String?) {
+        if (readingId == null) {
+            closePanel()
+            return
+        }
+        selectedId = readingId
+        returnPanel = null
+        panel = Panel.CONFIRM
+    }
+
     fun openMoment(entry: PreviewReading, fromDetail: Boolean = false) {
-        selectedId = entry.id
-        returnPanel = if (fromDetail) Panel.DETAIL else null
-        panel = if (!fromDetail && entry.id == MAIN_SAMPLE_ID && entry.moment == null) {
-            Panel.CONFIRM
+        if (!fromDetail && entry.moment == null) {
+            openConfirm(entry.id)
         } else {
-            Panel.CHOOSE_MOMENT
+            selectedId = entry.id
+            returnPanel = if (fromDetail) Panel.DETAIL else null
+            panel = Panel.CHOOSE_MOMENT
+        }
+    }
+
+    LaunchedEffect(bleSyncState, entries) {
+        val completed = bleSyncState as? BleSyncState.Completed ?: return@LaunchedEffect
+        val latestId = completed.latestReadingId ?: return@LaunchedEffect
+        if (completed.newCount > 0 && latestId != lastHandledSyncReadingId) {
+            val target = entries.firstOrNull { it.id == latestId }
+            if (target != null && target.moment == null) {
+                lastHandledSyncReadingId = latestId
+                openConfirm(latestId)
+            }
         }
     }
 
@@ -464,6 +507,7 @@ private fun NivelaApp() {
                         entries = entries,
                         range = historyRange,
                         onDateFilter = { panel = Panel.DATES },
+                        onConfirm = { openConfirm(it.id) },
                         onOpen = { openDetail(it) },
                         onFood = { openFood(it) },
                         onOpenReport = { showReport = true },
@@ -496,7 +540,7 @@ private fun NivelaApp() {
                     }
                     when (activePanel) {
                         Panel.MANUAL -> ReadingEditor(
-                            initial = ExampleDate.atTime(LocalTime.now().withSecond(0).withNano(0)),
+                            initial = activeDate().atTime(LocalTime.now().withSecond(0).withNano(0)),
                             existing = null,
                             onSave = { value, time ->
                                 if (isSaving) return@ReadingEditor
@@ -529,10 +573,10 @@ private fun NivelaApp() {
                                     ?: persistedReadings
                                         .filter { it.origin == PreviewOrigin.GD50 }
                                         .maxByOrNull { it.effectiveAt }
-                                if (target != null) {
-                                    openDetail(target)
-                                } else {
-                                    closePanel()
+                                when {
+                                    target == null -> closePanel()
+                                    target.moment == null -> openConfirm(target.id)
+                                    else -> openDetail(target)
                                 }
                             },
                             onRegisterManually = {
@@ -541,19 +585,22 @@ private fun NivelaApp() {
                             },
                             onBack = { closePanel() },
                         )
-                        Panel.DATES -> HistoryDateFilter(
-                            initial = historyRange ?: PreviewDateRange(PreviousDate, ExampleDate),
-                            hasFilter = historyRange != null,
-                            onApply = {
-                                historyRange = it
-                                closePanel()
-                            },
-                            onClear = {
-                                historyRange = null
-                                closePanel()
-                            },
-                            onBack = { closePanel() },
-                        )
+                        Panel.DATES -> {
+                            val today = activeDate()
+                            HistoryDateFilter(
+                                initial = historyRange ?: PreviewDateRange(today.minusDays(1), today),
+                                hasFilter = historyRange != null,
+                                onApply = {
+                                    historyRange = it
+                                    closePanel()
+                                },
+                                onClear = {
+                                    historyRange = null
+                                    closePanel()
+                                },
+                                onBack = { closePanel() },
+                            )
+                        }
                         Panel.DETAIL -> if (selected != null) {
                             ReadingDetail(
                                 reading = selected,
@@ -574,30 +621,75 @@ private fun NivelaApp() {
                                 onBack = { finishPanel() },
                             )
                         }
-                        Panel.CONFIRM -> if (selected != null) {
-                            Text("Lectura por confirmar", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "${selected.value} mg/dL · ${selected.effectiveAt.toLocalTime().previewClock()}",
-                                style = MaterialTheme.typography.bodyLarge,
-                            )
-                            Text(
-                                "¿Fue 2 horas después del almuerzo?",
-                                style = MaterialTheme.typography.headlineSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Button(
-                                onClick = { confirmMoment(selected, SuggestedMoment) },
-                                enabled = !isSaving,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { Text("Sí") }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceEvenly,
-                            ) {
-                                TextButton(onClick = { panel = Panel.CHOOSE_MOMENT }, enabled = !isSaving) {
-                                    Text("Cambiar")
+                        Panel.CONFIRM -> {
+                            if (selected == null) {
+                                LaunchedEffect(selectedId) { closePanel() }
+                            } else {
+                                val effectiveTime = selected.effectiveAt.toLocalTime()
+                                Text("Lectura por confirmar", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "${selected.value} mg/dL · ${effectiveTime.previewClock()}",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                )
+                                when (val suggestion = MomentSuggester.suggest(effectiveTime)) {
+                                    is MomentSuggestion.Suggested -> {
+                                        Text(
+                                            suggestion.moment.confirmationQuestion(),
+                                            style = MaterialTheme.typography.headlineSmall,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Button(
+                                            onClick = { confirmMoment(selected, suggestion.moment) },
+                                            enabled = !isSaving,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) { Text("Sí") }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceEvenly,
+                                        ) {
+                                            TextButton(
+                                                onClick = { panel = Panel.CHOOSE_MOMENT },
+                                                enabled = !isSaving,
+                                            ) { Text("Cambiar") }
+                                            TextButton(
+                                                onClick = { closePanel() },
+                                                enabled = !isSaving,
+                                            ) { Text("Luego") }
+                                        }
+                                    }
+                                    is MomentSuggestion.Ambiguous -> {
+                                        Text(
+                                            "¿A qué momento corresponde?",
+                                            style = MaterialTheme.typography.headlineSmall,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        suggestion.candidates.forEach { candidate ->
+                                            Button(
+                                                onClick = { confirmMoment(selected, candidate) },
+                                                enabled = !isSaving,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) { Text(candidate.title) }
+                                        }
+                                        val others = Moment.entries.filterNot { it in suggestion.candidates }
+                                        if (others.isNotEmpty()) {
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                            others.forEach { moment ->
+                                                TextButton(
+                                                    onClick = { confirmMoment(selected, moment) },
+                                                    enabled = !isSaving,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                ) {
+                                                    Text(moment.title, modifier = Modifier.fillMaxWidth())
+                                                }
+                                            }
+                                        }
+                                        TextButton(
+                                            onClick = { closePanel() },
+                                            enabled = !isSaving,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) { Text("Luego") }
+                                    }
                                 }
-                                TextButton(onClick = { closePanel() }, enabled = !isSaving) { Text("Luego") }
                             }
                         }
                         Panel.CHOOSE_MOMENT -> if (selected != null) {
@@ -699,7 +791,8 @@ private fun TodayScreen(
     onFood: (PreviewReading) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val readings = entries.filter { it.effectiveAt.toLocalDate() == ExampleDate }.sortedByDescending { it.effectiveAt }
+    val today = activeDate()
+    val readings = entries.filter { it.effectiveAt.toLocalDate() == today }.sortedByDescending { it.effectiveAt }
     val confirmed = readings.filter { it.moment != null }
     val pending = readings.firstOrNull { it.moment == null }
     val highlighted = pending ?: readings.firstOrNull()
@@ -717,7 +810,7 @@ private fun TodayScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                ExampleDay,
+                today.todayLabel(),
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -791,6 +884,7 @@ private fun HistoryScreen(
     entries: List<PreviewReading>,
     range: PreviewDateRange?,
     onDateFilter: () -> Unit,
+    onConfirm: (PreviewReading) -> Unit,
     onOpen: (PreviewReading) -> Unit,
     onFood: (PreviewReading) -> Unit,
     onOpenReport: () -> Unit,
@@ -849,7 +943,11 @@ private fun HistoryScreen(
         if (groups.isEmpty()) {
             item("empty") {
                 Text(
-                    if (range != null) "No hay lecturas con esos filtros." else "No hay lecturas pendientes de clasificar.",
+                    when {
+                        range != null -> "No hay lecturas con esos filtros."
+                        onlyPending -> "No hay lecturas pendientes de clasificar."
+                        else -> "Aún no hay lecturas registradas."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -860,7 +958,7 @@ private fun HistoryScreen(
             items(dayEntries, key = { it.id }) { entry ->
                 HistoryRow(
                     entry = entry,
-                    onOpen = { onOpen(entry) },
+                    onOpen = { if (entry.moment == null) onConfirm(entry) else onOpen(entry) },
                     onFood = { onFood(entry) },
                 )
             }
@@ -882,11 +980,13 @@ private fun ScreenTitle(title: String) {
             NivelaMark()
             Text("Nivela", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         }
-        Text(
-            "Datos de ejemplo",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (BuildConfig.IS_DEMO) {
+            Text(
+                "Datos de ejemplo",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
     Text(
         title,
@@ -1154,9 +1254,11 @@ private fun ReportFlow(
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val defaultEnd = activeDate()
+    val defaultStart = defaultEnd.minusDays(1)
     var kind by rememberSaveable { mutableStateOf<ReportKind?>(null) }
-    var startDay by rememberSaveable { mutableLongStateOf((readings.minOfOrNull { it.date } ?: PreviousDate).toEpochDay()) }
-    var endDay by rememberSaveable { mutableLongStateOf((readings.maxOfOrNull { it.date } ?: ExampleDate).toEpochDay()) }
+    var startDay by rememberSaveable { mutableLongStateOf((readings.minOfOrNull { it.date } ?: defaultStart).toEpochDay()) }
+    var endDay by rememberSaveable { mutableLongStateOf((readings.maxOfOrNull { it.date } ?: defaultEnd).toEpochDay()) }
     var selectingDate by rememberSaveable { mutableStateOf<ReportDateField?>(null) }
     var preview by rememberSaveable { mutableStateOf(false) }
     var attempted by rememberSaveable { mutableStateOf(false) }
@@ -1368,11 +1470,13 @@ private fun ReportPreview(
                         "${start.format(ReportDateFormat)} al ${end.format(ReportDateFormat)}",
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    Text(
-                        "Datos de ejemplo",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (BuildConfig.IS_DEMO) {
+                        Text(
+                            "Datos de ejemplo",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
             if (wideLayout) {

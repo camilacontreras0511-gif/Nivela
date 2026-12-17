@@ -35,7 +35,7 @@
         </activity>
         <provider
             android:name=".NivelaReportProvider"
-            android:authorities="${applicationId}.reportes"
+            android:authorities="${applicationId}.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
             <meta-data
