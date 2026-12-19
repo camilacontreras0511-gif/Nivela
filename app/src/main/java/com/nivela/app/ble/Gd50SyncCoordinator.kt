@@ -1,10 +1,12 @@
 package com.nivela.app.ble
 
+import android.bluetooth.BluetoothDevice
 import android.content.Context
 import com.nivela.app.ble.protocol.EarlyStopTracker
 import com.nivela.app.ble.protocol.Gd50PacketParser
 import com.nivela.app.ble.protocol.RacpProtocol
 import com.nivela.app.data.GlucoseReadingRepository
+import com.nivela.app.data.NivelaDatabase
 import java.time.LocalDateTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -47,6 +49,18 @@ internal class Gd50SyncCoordinator(
     private var activeJob: Job? = null
 
     fun hasBlePermissions(): Boolean = scanner.hasBlePermissions()
+
+    fun syncedDeviceAddress(): String? =
+        syncPrefs.getString(KEY_LAST_DEVICE, null) ?: knownDeviceIds().singleOrNull()
+
+    suspend fun syncDetectedDevice(device: BluetoothDevice): String? {
+        if (!scanner.hasBlePermissions() || !syncMutex.tryLock()) return null
+        try {
+            return transferFrom(device)
+        } finally {
+            syncMutex.unlock()
+        }
+    }
 
     fun reset() {
         cancelSync()
@@ -115,13 +129,19 @@ internal class Gd50SyncCoordinator(
                 return
             }
         }
+        transferFrom(device, _state)
+    }
 
+    private suspend fun transferFrom(
+        device: BluetoothDevice,
+        manualState: MutableStateFlow<BleSyncState>? = null,
+    ): String? {
         val disconnectSignal = CompletableDeferred<Int>()
         val bleManager = Gd50BleManager(
             context = appContext,
             onBondingStateChanged = { bonding ->
-                if (bonding && _state.value is BleSyncState.Connecting) {
-                    _state.value = BleSyncState.Bonding
+                if (bonding && manualState != null && manualState.value is BleSyncState.Connecting) {
+                    manualState.value = BleSyncState.Bonding
                 }
             },
             onUnexpectedDisconnect = { reason ->
@@ -133,7 +153,7 @@ internal class Gd50SyncCoordinator(
 
         try {
             bleManager.resetChannels()
-            _state.value = BleSyncState.Connecting
+            manualState?.value = BleSyncState.Connecting
 
             // Conexión + descubrimiento 0x1808 + suscripciones secuenciales + Bond bajo demanda
             bleManager.connectAndSubscribe(device, CONNECT_TIMEOUT_MS)
@@ -145,7 +165,7 @@ internal class Gd50SyncCoordinator(
                 consecutiveDuplicateThreshold = EARLY_STOP_CONSECUTIVE_DUPLICATES,
             )
 
-            _state.value = BleSyncState.Syncing(receivedCount = 0)
+            manualState?.value = BleSyncState.Syncing(receivedCount = 0)
 
             val outcome = executeAllRecordsSync(
                 bleManager = bleManager,
@@ -153,6 +173,7 @@ internal class Gd50SyncCoordinator(
                 earlyStop = earlyStop,
                 disconnectSignal = disconnectSignal,
                 stats = stats,
+                manualState = manualState,
             )
 
             when (outcome) {
@@ -161,7 +182,8 @@ internal class Gd50SyncCoordinator(
                     withTimeoutOrNull(ABORT_TIMEOUT_MS) {
                         runCatching { bleManager.abortRacpOperation() }
                     }
-                    _state.value = successStateFrom(stats)
+                    manualState?.value = successStateFrom(stats)
+                    if (manualState != null) rememberDevice(deviceId)
                 }
 
                 is TransferOutcome.Racp -> when (val response = outcome.response) {
@@ -170,12 +192,13 @@ internal class Gd50SyncCoordinator(
                         if (!fullSyncDone) {
                             markFullSyncCompleted(deviceId)
                         }
-                        _state.value = successStateFrom(stats)
+                        manualState?.value = successStateFrom(stats)
+                        if (manualState != null) rememberDevice(deviceId)
                     }
 
                     is RacpProtocol.RacpResponse.Error -> {
                         val msg = "El glucómetro reportó un error RACP (código ${response.responseCode})."
-                        _state.value = if (stats.newCount > 0) {
+                        manualState?.value = if (stats.newCount > 0) {
                             BleSyncState.Incomplete(savedCount = stats.newCount, reason = msg)
                         } else {
                             BleSyncState.Error(msg)
@@ -185,7 +208,7 @@ internal class Gd50SyncCoordinator(
                     is RacpProtocol.RacpResponse.RecordCount,
                     is RacpProtocol.RacpResponse.Invalid -> {
                         val msg = "Respuesta inesperada del glucómetro durante la transferencia."
-                        _state.value = if (stats.newCount > 0) {
+                        manualState?.value = if (stats.newCount > 0) {
                             BleSyncState.Incomplete(savedCount = stats.newCount, reason = msg)
                         } else {
                             BleSyncState.Error(msg)
@@ -195,7 +218,7 @@ internal class Gd50SyncCoordinator(
 
                 is TransferOutcome.Disconnected -> {
                     val msg = "Se perdió la conexión con el glucómetro antes de completar la sincronización."
-                    _state.value = if (stats.newCount > 0) {
+                    manualState?.value = if (stats.newCount > 0) {
                         BleSyncState.Incomplete(savedCount = stats.newCount, reason = msg)
                     } else {
                         BleSyncState.Error(msg)
@@ -204,7 +227,7 @@ internal class Gd50SyncCoordinator(
 
                 TransferOutcome.TimedOut -> {
                     val msg = "Tiempo de espera agotado (60 s) esperando confirmación del glucómetro."
-                    _state.value = if (stats.newCount > 0) {
+                    manualState?.value = if (stats.newCount > 0) {
                         BleSyncState.Incomplete(savedCount = stats.newCount, reason = msg)
                     } else {
                         BleSyncState.Error(msg)
@@ -212,11 +235,11 @@ internal class Gd50SyncCoordinator(
                 }
             }
         } catch (cancel: CancellationException) {
-            _state.value = BleSyncState.Idle
+            manualState?.value = BleSyncState.Idle
             throw cancel
         } catch (_: Exception) {
             val msg = "No se pudo completar la conexión con el glucómetro."
-            _state.value = if (stats.newCount > 0) {
+            manualState?.value = if (stats.newCount > 0) {
                 BleSyncState.Incomplete(savedCount = stats.newCount, reason = msg)
             } else {
                 BleSyncState.Error(msg)
@@ -227,6 +250,11 @@ internal class Gd50SyncCoordinator(
                 bleManager.disconnectAndCloseSafely()
             }
         }
+        return stats.latestReadingId
+    }
+
+    private fun rememberDevice(deviceId: String) {
+        syncPrefs.edit().putString(KEY_LAST_DEVICE, deviceId).apply()
     }
 
     private fun successStateFrom(stats: SyncStats): BleSyncState =
@@ -246,6 +274,7 @@ internal class Gd50SyncCoordinator(
         earlyStop: EarlyStopTracker,
         disconnectSignal: CompletableDeferred<Int>,
         stats: SyncStats,
+        manualState: MutableStateFlow<BleSyncState>?,
     ): TransferOutcome {
         val parser = Gd50PacketParser()
 
@@ -279,9 +308,7 @@ internal class Gd50SyncCoordinator(
                 is GlucoseReadingRepository.BleImportOutcome.ConflictRecorded,
                 is GlucoseReadingRepository.BleImportOutcome.NeedsReviewRecorded -> false
             }
-            if (_state.value is BleSyncState.Syncing) {
-                _state.value = BleSyncState.Syncing(receivedCount = stats.totalCount)
-            }
+            manualState?.value = BleSyncState.Syncing(receivedCount = stats.totalCount)
             return shouldEarlyStop
         }
 
@@ -367,9 +394,22 @@ internal class Gd50SyncCoordinator(
     }
 
     companion object {
+        @Volatile
+        private var instance: Gd50SyncCoordinator? = null
+
+        fun getInstance(context: Context): Gd50SyncCoordinator =
+            instance ?: synchronized(this) {
+                val app = context.applicationContext
+                instance ?: Gd50SyncCoordinator(
+                    app,
+                    GlucoseReadingRepository(NivelaDatabase.getInstance(app).glucoseReadingDao()),
+                ).also { instance = it }
+            }
+
         const val EARLY_STOP_CONSECUTIVE_DUPLICATES = EarlyStopTracker.DEFAULT_THRESHOLD
         private const val PREFS_NAME = "nivela_ble_sync_prefs"
         private const val KEY_FULL_SYNC_PREFIX = "full_sync_completed_"
+        private const val KEY_LAST_DEVICE = "last_device"
         private const val SCAN_TIMEOUT_MS = 15_000L
         private const val CONNECT_TIMEOUT_MS = 20_000L
         private const val TRANSFER_TIMEOUT_MS = 60_000L
