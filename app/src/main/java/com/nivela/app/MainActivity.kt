@@ -1,7 +1,9 @@
 package com.nivela.app
 
 import android.Manifest
+import android.content.Intent
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -51,7 +53,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -80,6 +81,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import com.nivela.app.ble.BleSyncState
+import com.nivela.app.ble.Gd50AutoSyncService
 import com.nivela.app.ble.Gd50SyncCoordinator
 import com.nivela.app.data.GlucoseReadingRepository
 import com.nivela.app.data.NivelaDatabase
@@ -97,15 +99,54 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+    private var notificationReadingId by mutableStateOf<String?>(null)
+    private var notificationsAvailable by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        notificationReadingId = if (savedInstanceState == null) {
+            ReadingNotifications.readingId(intent)
+        } else {
+            savedInstanceState.getString(STATE_NOTIFICATION_READING)
+        }
         enableEdgeToEdge()
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
         setContent {
             MaterialTheme(colorScheme = NivelaColors) {
-                NivelaApp()
+                NivelaApp(
+                    notificationReadingId = notificationReadingId,
+                    onNotificationOpened = { id ->
+                        if (notificationReadingId == id) notificationReadingId = null
+                    },
+                    notificationsAvailable = notificationsAvailable,
+                    onNotificationPermissionResult = ::refreshNotificationPermission,
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        ReadingNotifications.readingId(intent)?.let { notificationReadingId = it }
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        refreshNotificationPermission()
+        Gd50AutoSyncService.resumeIfEnabled(this)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_NOTIFICATION_READING, notificationReadingId)
+    }
+
+    private fun refreshNotificationPermission() {
+        notificationsAvailable = ReadingNotifications.canPostReading(this)
+    }
+
+    private companion object {
+        const val STATE_NOTIFICATION_READING = "notification_reading"
     }
 }
 
@@ -234,7 +275,12 @@ private fun sampleReadings(saved: DemoReadingDetails): List<PreviewReading> {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NivelaApp() {
+private fun NivelaApp(
+    notificationReadingId: String?,
+    onNotificationOpened: (String) -> Unit,
+    notificationsAvailable: Boolean,
+    onNotificationPermissionResult: () -> Unit,
+) {
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.TODAY) }
     var showReport by rememberSaveable { mutableStateOf(false) }
     var panel by rememberSaveable { mutableStateOf<Panel?>(null) }
@@ -251,21 +297,33 @@ private fun NivelaApp() {
     val repository = remember(context) {
         GlucoseReadingRepository(NivelaDatabase.getInstance(context).glucoseReadingDao())
     }
-    val syncCoordinator = remember(context, repository) {
-        Gd50SyncCoordinator(context, repository)
-    }
-    DisposableEffect(syncCoordinator) {
-        onDispose { syncCoordinator.cancelSync() }
+    val syncCoordinator = remember(context) {
+        Gd50SyncCoordinator.getInstance(context)
     }
     val bleSyncState by syncCoordinator.state.collectAsState()
+    val autoSyncStatus by Gd50AutoSyncService.status.collectAsState()
+    var autoSyncMessage by remember { mutableStateOf<String?>(null) }
+    fun enableAutoSync() {
+        if (!Gd50AutoSyncService.enable(context)) {
+            autoSyncMessage = "No se pudo activar la sincronización automática. Revisa los permisos de Bluetooth."
+        }
+    }
+
     val blePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         syncCoordinator.startSync()
     }
-    val persistedReadings by remember(repository) {
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        onNotificationPermissionResult()
+        enableAutoSync()
+    }
+    val loadedReadings: List<PreviewReading>? by remember(repository) {
         repository.observeValidReadings()
-    }.collectAsState(initial = emptyList())
+    }.collectAsState(initial = null)
+    val persistedReadings = loadedReadings.orEmpty()
     val persistedIds = remember(persistedReadings) {
         persistedReadings.mapTo(hashSetOf()) { it.id }
     }
@@ -337,6 +395,7 @@ private fun NivelaApp() {
                     if (pendingReading?.id == entry.id) {
                         pendingReading = entry
                     }
+                    if (entry.moment != null) ReadingNotifications.clearReading(context, entry.id)
                     panel = nextPanel
                 } catch (_: Exception) {
                     saveFailed = true
@@ -394,16 +453,36 @@ private fun NivelaApp() {
         }
     }
 
-    LaunchedEffect(bleSyncState, entries) {
+    LaunchedEffect(bleSyncState, entries, panel, notificationReadingId) {
+        if (panel != Panel.SYNC || notificationReadingId != null) return@LaunchedEffect
         val completed = bleSyncState as? BleSyncState.Completed ?: return@LaunchedEffect
         val latestId = completed.latestReadingId ?: return@LaunchedEffect
         if (completed.newCount > 0 && latestId != lastHandledSyncReadingId) {
             val target = entries.firstOrNull { it.id == latestId }
             if (target != null && target.moment == null) {
+                autoSyncMessage = null
                 lastHandledSyncReadingId = latestId
                 openConfirm(latestId)
             }
         }
+    }
+
+    LaunchedEffect(notificationReadingId, isSaving) {
+        val id = notificationReadingId ?: return@LaunchedEffect
+        if (isSaving) return@LaunchedEffect
+        val target = repository.findValidReading(id)
+        if (target != null) {
+            pendingReading = target
+            showReport = false
+            selectedTab = MainTab.TODAY
+            saveFailed = false
+            if (target.moment == null) {
+                openConfirm(target.id)
+            } else {
+                openDetail(target)
+            }
+        }
+        onNotificationOpened(id)
     }
 
     fun loadNoteDraft(entry: PreviewReading) {
@@ -492,8 +571,38 @@ private fun NivelaApp() {
                     TodayScreen(
                         entries = entries,
                         onSync = {
+                            autoSyncMessage = null
                             syncCoordinator.reset()
                             panel = Panel.SYNC
+                        },
+                        autoSyncStatus = autoSyncStatus,
+                        autoSyncMessage = autoSyncMessage,
+                        onToggleAutoSync = {
+                            autoSyncMessage = null
+                            when {
+                                autoSyncStatus != Gd50AutoSyncService.Status.OFF -> {
+                                    Gd50AutoSyncService.disable(context)
+                                }
+                                syncCoordinator.syncedDeviceAddress() == null || !syncCoordinator.hasBlePermissions() -> {
+                                    autoSyncMessage = "Sincroniza tu GD50 una vez para activar la detección automática."
+                                    syncCoordinator.reset()
+                                    panel = Panel.SYNC
+                                }
+                                ReadingNotifications.needsPermission(context) -> {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                                else -> enableAutoSync()
+                            }
+                        },
+                        onEnableNotifications = if (!notificationsAvailable) {
+                            {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
+                                )
+                            }
+                        } else {
+                            null
                         },
                         onManual = { openManual() },
                         onConfirm = { openMoment(it) },
@@ -565,26 +674,31 @@ private fun NivelaApp() {
                             },
                             onBack = { closePanel() },
                         )
-                        Panel.SYNC -> SyncDemoPanel(
-                            state = bleSyncState,
-                            onStart = { startBleSync() },
-                            onViewReading = { latestId ->
-                                val target = latestId?.let { id -> entries.firstOrNull { it.id == id } }
-                                    ?: persistedReadings
-                                        .filter { it.origin == PreviewOrigin.GD50 }
-                                        .maxByOrNull { it.effectiveAt }
-                                when {
-                                    target == null -> closePanel()
-                                    target.moment == null -> openConfirm(target.id)
-                                    else -> openDetail(target)
-                                }
-                            },
-                            onRegisterManually = {
-                                syncCoordinator.cancelSync()
-                                openManual()
-                            },
-                            onBack = { closePanel() },
-                        )
+                        Panel.SYNC -> {
+                            if (bleSyncState == BleSyncState.Idle) {
+                                autoSyncMessage?.let { Text(it) }
+                            }
+                            SyncDemoPanel(
+                                state = bleSyncState,
+                                onStart = { startBleSync() },
+                                onViewReading = { latestId ->
+                                    val target = latestId?.let { id -> entries.firstOrNull { it.id == id } }
+                                        ?: persistedReadings
+                                            .filter { it.origin == PreviewOrigin.GD50 }
+                                            .maxByOrNull { it.effectiveAt }
+                                    when {
+                                        target == null -> closePanel()
+                                        target.moment == null -> openConfirm(target.id)
+                                        else -> openDetail(target)
+                                    }
+                                },
+                                onRegisterManually = {
+                                    syncCoordinator.cancelSync()
+                                    openManual()
+                                },
+                                onBack = { closePanel() },
+                            )
+                        }
                         Panel.DATES -> {
                             val today = activeDate()
                             HistoryDateFilter(
@@ -623,7 +737,9 @@ private fun NivelaApp() {
                         }
                         Panel.CONFIRM -> {
                             if (selected == null) {
-                                LaunchedEffect(selectedId) { closePanel() }
+                                if (loadedReadings != null) {
+                                    LaunchedEffect(selectedId) { closePanel() }
+                                }
                             } else {
                                 val effectiveTime = selected.effectiveAt.toLocalTime()
                                 Text("Lectura por confirmar", style = MaterialTheme.typography.titleMedium)
@@ -785,6 +901,10 @@ private fun NivelaApp() {
 private fun TodayScreen(
     entries: List<PreviewReading>,
     onSync: () -> Unit,
+    autoSyncStatus: Gd50AutoSyncService.Status,
+    autoSyncMessage: String?,
+    onToggleAutoSync: () -> Unit,
+    onEnableNotifications: (() -> Unit)?,
     onManual: () -> Unit,
     onConfirm: (PreviewReading) -> Unit,
     onOpen: (PreviewReading) -> Unit,
@@ -816,6 +936,21 @@ private fun TodayScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             TextButton(onClick = onSync) { Text("Sincronizar") }
+        }
+        val autoSyncLabel = when (autoSyncStatus) {
+            Gd50AutoSyncService.Status.OFF -> null
+            Gd50AutoSyncService.Status.LISTENING -> "Buscando nuevas tomas del GD50"
+            Gd50AutoSyncService.Status.BLUETOOTH_OFF -> "Enciende Bluetooth para reanudar"
+            Gd50AutoSyncService.Status.RETRYING -> "Reintentando la detección del GD50"
+        }
+        TextButton(onClick = onToggleAutoSync) {
+            Text(if (autoSyncLabel == null) "Activar sincronización automática" else "Pausar sincronización automática")
+        }
+        (autoSyncMessage ?: autoSyncLabel)?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall)
+        }
+        if (autoSyncLabel != null && onEnableNotifications != null) {
+            TextButton(onClick = onEnableNotifications) { Text("Permitir avisos de nuevas tomas") }
         }
         if (highlighted != null) {
             val question = highlighted.moment?.questionFor(highlighted.value)

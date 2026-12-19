@@ -35,6 +35,9 @@ internal class GlucoseReadingRepository(
             entities.mapNotNull(::toPreviewReadingOrNull)
         }
 
+    suspend fun findValidReading(id: String): PreviewReading? =
+        dao.findById(id)?.let(::toPreviewReadingOrNull)
+
     /**
      * Observa lecturas en revisión (`NEEDS_REVIEW`, `CONFLICT`) o que no cumplen
      * los requisitos de mapeo seguro, separadas del listado normal.
